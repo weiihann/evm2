@@ -180,8 +180,8 @@ pub(crate) fn calculate_iteration_count(exp_length: u64, exp_highp: &U256, multi
 }
 
 /// Run the modexp precompile, charging `min_price` before reading the lengths and
-/// `calc_gas(base_len, exp_len, mod_len, exp_highp)` in total. `eip7823` enables the EIP-7823
-/// input size limit.
+/// `max(min_price, calc_gas(base_len, exp_len, mod_len, exp_highp))` in total. `eip7823` enables
+/// the EIP-7823 input size limit.
 pub fn run_with_gas_calc(
     input: &[u8],
     gas: &mut GasTracker,
