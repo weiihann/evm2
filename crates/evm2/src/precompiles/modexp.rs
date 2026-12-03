@@ -152,19 +152,19 @@ fn modexp_big(base: &[u8], exponent: &[u8], modulus: &[u8]) -> Vec<u8> {
 /// See: <https://eips.ethereum.org/EIPS/eip-198>
 /// See: <https://etherscan.io/address/0000000000000000000000000000000000000005>
 pub fn run_byzantium(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
-    run_inner(input, gas, BYZANTIUM_PARAMS, false, byzantium_gas_calc)
+    run_with_gas_calc(input, gas, BYZANTIUM_PARAMS.min_price, false, byzantium_gas_calc)
 }
 
 /// See: <https://eips.ethereum.org/EIPS/eip-2565>
 /// Gas cost of berlin is modified from byzantium.
 pub fn run_berlin(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
-    run_inner(input, gas, BERLIN_PARAMS, false, berlin_gas_calc)
+    run_with_gas_calc(input, gas, BERLIN_PARAMS.min_price, false, berlin_gas_calc)
 }
 
 /// See: <https://eips.ethereum.org/EIPS/eip-7823>
 /// See: <https://eips.ethereum.org/EIPS/eip-7883>
 pub fn run_osaka(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
-    run_inner(input, gas, OSAKA_PARAMS, true, osaka_gas_calc)
+    run_with_gas_calc(input, gas, OSAKA_PARAMS.min_price, true, osaka_gas_calc)
 }
 
 /// Calculate the iteration count for the modexp precompile.
@@ -179,16 +179,18 @@ pub(crate) fn calculate_iteration_count(exp_length: u64, exp_highp: &U256, multi
     max(iteration_count, 1)
 }
 
-/// Run the modexp precompile.
-fn run_inner(
+/// Run the modexp precompile, charging `min_price` before reading the lengths and
+/// `calc_gas(base_len, exp_len, mod_len, exp_highp)` in total. `eip7823` enables the EIP-7823
+/// input size limit.
+pub fn run_with_gas_calc(
     input: &[u8],
     gas: &mut GasTracker,
-    params: GasCalcParams,
-    osaka: bool,
+    min_price: u64,
+    eip7823: bool,
     calc_gas: fn(u64, u64, u64, &U256) -> u64,
 ) -> PrecompileResult {
     // Fail before parsing the lengths when the minimum price is unaffordable.
-    gas.spend(params.min_price)?;
+    gas.spend(min_price)?;
 
     // The format of input is:
     // <length_of_BASE> <length_of_EXPONENT> <length_of_MODULUS> <BASE> <EXPONENT> <MODULUS>
@@ -223,10 +225,10 @@ fn run_inner(
 
     // Check if we have enough gas.
     let gas_cost = calc_gas(base_len64, exp_len64, mod_len64, &exp_highp);
-    gas.spend(gas_cost - params.min_price)?;
+    gas.spend(gas_cost.saturating_sub(min_price))?;
 
     // EIP-7823 limits the size of the inputs, after the gas is charged.
-    if osaka
+    if eip7823
         && [base_len64, exp_len64, mod_len64]
             .into_iter()
             .any(|len| len > eip7823::INPUT_SIZE_LIMIT as u64)
@@ -289,6 +291,12 @@ pub(crate) fn berlin_gas_calc(base_len: u64, exp_len: u64, mod_len: u64, exp_hig
 /// 3. Increase cost when base or modulus is larger than 32 bytes
 pub(crate) fn osaka_gas_calc(base_len: u64, exp_len: u64, mod_len: u64, exp_highp: &U256) -> u64 {
     gas_calc(base_len, exp_len, mod_len, exp_highp, OSAKA_PARAMS, osaka_multiplication_complexity)
+}
+
+/// EIP-7883 `multiplication_complexity * iteration_count`, before the minimum price.
+pub fn osaka_complexity(base_len: u64, exp_len: u64, mod_len: u64, exp_highp: &U256) -> U256 {
+    let iteration_count = calculate_iteration_count(exp_len, exp_highp, OSAKA_PARAMS.multiplier);
+    osaka_multiplication_complexity(max(base_len, mod_len)) * U256::from(iteration_count)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1049,5 +1057,68 @@ mod tests {
             let exponent = (composite - U256::from(2)).to_be_bytes::<32>();
             assert_eq!(fermat_inverse(&[7], &exponent, &composite.to_be_bytes::<32>()), None);
         }
+    }
+
+    fn run_with(
+        input: &[u8],
+        gas_limit: u64,
+        min_price: u64,
+        calc_gas: fn(u64, u64, u64, &U256) -> u64,
+    ) -> Result<(u64, Vec<u8>), Option<PrecompileHalt>> {
+        let mut gas = GasTracker::new(gas_limit);
+        run_with_gas_calc(input, &mut gas, min_price, true, calc_gas)
+            .map(|output| (gas.spent(), output.bytes().to_vec()))
+            .map_err(|err| err.as_halt().cloned())
+    }
+
+    #[test]
+    fn run_with_gas_calc_spends_calc_gas() {
+        fn doubled(base_len: u64, exp_len: u64, mod_len: u64, exp_highp: &U256) -> u64 {
+            2 * osaka_gas_calc(base_len, exp_len, mod_len, exp_highp)
+        }
+
+        for (test, &osaka_gas) in TESTS.iter().zip(OSAKA_GAS.iter()) {
+            let input = hex::decode(test.input).unwrap();
+            let expected = hex::decode(test.expected).unwrap();
+            assert_eq!(
+                run_with(&input, 2 * osaka_gas, 1_000, doubled),
+                Ok((2 * osaka_gas, expected)),
+                "{}",
+                test.name
+            );
+            assert_eq!(
+                run_with(&input, 2 * osaka_gas - 1, 1_000, doubled),
+                Err(Some(PrecompileHalt::OutOfGas)),
+                "{}",
+                test.name
+            );
+        }
+    }
+
+    #[test]
+    fn run_with_gas_calc_spends_at_least_min_price() {
+        let input = hex::decode(TESTS[2].input).unwrap();
+        assert_eq!(run_with(&input, 700, 700, |_, _, _, _| 0).map(|(spent, _)| spent), Ok(700));
+        assert_eq!(run_with(&input, 699, 700, |_, _, _, _| 0), Err(Some(PrecompileHalt::OutOfGas)));
+    }
+
+    #[test]
+    fn osaka_complexity_with_min_price_is_osaka_gas() {
+        fn osaka(base_len: u64, exp_len: u64, mod_len: u64, exp_highp: &U256) -> u64 {
+            max(500, osaka_complexity(base_len, exp_len, mod_len, exp_highp).saturating_to())
+        }
+
+        for (test, &osaka_gas) in TESTS.iter().zip(OSAKA_GAS.iter()) {
+            let input = hex::decode(test.input).unwrap();
+            let expected = hex::decode(test.expected).unwrap();
+            assert_eq!(
+                run_with(&input, osaka_gas, 500, osaka),
+                Ok((osaka_gas, expected)),
+                "{}",
+                test.name
+            );
+        }
+        assert_eq!(osaka_complexity(1, 1, 1, &U256::from(3)), U256::from(16));
+        assert_eq!(osaka_complexity(512, 128, 512, &U256::MAX), U256::from(14_671_872));
     }
 }

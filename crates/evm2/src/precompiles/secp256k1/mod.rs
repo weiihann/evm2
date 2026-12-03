@@ -32,7 +32,12 @@ use alloy_primitives::Bytes;
 pub fn run(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
     const ECRECOVER_BASE: u64 = 3_000;
 
-    gas.spend(ECRECOVER_BASE)?;
+    run_with_gas_cost(input, ECRECOVER_BASE, gas)
+}
+
+/// `ecrecover` precompile function charging `gas_cost`.
+pub fn run_with_gas_cost(input: &[u8], gas_cost: u64, gas: &mut GasTracker) -> PrecompileResult {
+    gas.spend(gas_cost)?;
 
     let input = right_pad::<128>(input);
 
@@ -61,5 +66,36 @@ core::cfg_select! {
     }
     _ => {
         pub(crate) use k256::ecrecover;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::precompiles::PrecompileHalt;
+    use alloy_primitives::hex;
+
+    #[test]
+    fn run_with_gas_cost_spends_gas_cost() {
+        let input = hex!(
+            "18c547e4f7b0f325ad1e56f57e26c745b09a3e503d86e00e5255ff7f715d3d1c"
+            "000000000000000000000000000000000000000000000000000000000000001c"
+            "73b1693892219d736caba55bdb67216e485557ea6b6af75f37096c9aa6a5a75f"
+            "eeb940b1d03b21e36b0e47e79769f095fe2ab855bd91e3a38756b7d75a9c4549"
+        );
+        let address = hex!("000000000000000000000000a94f5374fce5edbc8e2a8697c15331677e6ebf0b");
+        let spent = |gas_limit, recover: &dyn Fn(&mut GasTracker) -> PrecompileResult| {
+            let mut gas = GasTracker::new(gas_limit);
+            recover(&mut gas)
+                .map(|output| (gas.spent(), output.bytes().to_vec()))
+                .map_err(|err| err.as_halt().cloned())
+        };
+        let ethereum = |gas: &mut GasTracker| run(&input, gas);
+        let custom = |gas: &mut GasTracker| run_with_gas_cost(&input, 3_500, gas);
+
+        assert_eq!(spent(3_000, &ethereum), Ok((3_000, address.to_vec())));
+        assert_eq!(spent(2_999, &ethereum), Err(Some(PrecompileHalt::OutOfGas)));
+        assert_eq!(spent(3_500, &custom), Ok((3_500, address.to_vec())));
+        assert_eq!(spent(3_499, &custom), Err(Some(PrecompileHalt::OutOfGas)));
     }
 }

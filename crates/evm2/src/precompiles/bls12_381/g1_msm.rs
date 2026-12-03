@@ -24,6 +24,16 @@ use crate::{
 /// point (`128` bytes).
 /// See also: <https://eips.ethereum.org/EIPS/eip-2537#abi-for-g1-multiexponentiation>
 pub fn run(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
+    run_with_base_fee(input, G1_MSM_BASE_GAS_FEE, gas)
+}
+
+/// Implements EIP-2537 G1MSM precompile with `base_gas_fee` as the price per point before the
+/// discount. See [`run`].
+pub fn run_with_base_fee(
+    input: &[u8],
+    base_gas_fee: u64,
+    gas: &mut GasTracker,
+) -> PrecompileResult {
     let input_len = input.len();
     if input_len == 0 || !input_len.is_multiple_of(G1_MSM_INPUT_LENGTH) {
         return Err(PrecompileHalt::Bls12381G1MsmInputLength.into());
@@ -31,7 +41,7 @@ pub fn run(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
 
     let input_chunks = input.as_chunks::<G1_MSM_INPUT_LENGTH>().0;
     let k = input_chunks.len();
-    let required_gas = msm_required_gas(k, &DISCOUNT_TABLE_G1_MSM, G1_MSM_BASE_GAS_FEE);
+    let required_gas = msm_required_gas(k, &DISCOUNT_TABLE_G1_MSM, base_gas_fee);
     gas.spend(required_gas)?;
 
     let mut valid_pairs_iter = input_chunks.iter().map(|pair| {
@@ -140,5 +150,34 @@ mod test {
         // Many pairs with scalars just below `r` (bit 254 set) sum to `-n(n+1)/2 * P`.
         let pairs = (0..64u64).map(|i| (&point, r - U256::from(1 + i))).collect::<Vec<_>>();
         assert_eq!(msm(&pairs), msm(&[(&point, r - U256::from(64 * 65 / 2))]));
+    }
+
+    #[test]
+    fn msm_spends_discounted_base_fee() {
+        let spent = |gas_limit, msm: &dyn Fn(&mut GasTracker) -> PrecompileResult| {
+            let mut gas = GasTracker::new(gas_limit);
+            msm(&mut gas).map(|_| gas.spent()).map_err(|err| err.as_halt().cloned())
+        };
+
+        for k in 1..=129 {
+            let input = [0; G1_MSM_INPUT_LENGTH].repeat(k);
+            let discount = u64::from(DISCOUNT_TABLE_G1_MSM[k.min(128) - 1]);
+            let price = |base_gas_fee| k as u64 * discount * base_gas_fee / 1_000;
+            let ethereum = |gas: &mut GasTracker| run(&input, gas);
+            let custom = |gas: &mut GasTracker| run_with_base_fee(&input, 16_000, gas);
+
+            assert_eq!(spent(price(12_000), &ethereum), Ok(price(12_000)), "k = {k}");
+            assert_eq!(
+                spent(price(12_000) - 1, &ethereum),
+                Err(Some(PrecompileHalt::OutOfGas)),
+                "k = {k}"
+            );
+            assert_eq!(spent(price(16_000), &custom), Ok(price(16_000)), "k = {k}");
+            assert_eq!(
+                spent(price(16_000) - 1, &custom),
+                Err(Some(PrecompileHalt::OutOfGas)),
+                "k = {k}"
+            );
+        }
     }
 }

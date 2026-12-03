@@ -33,7 +33,12 @@ pub(crate) const RETURN_VALUE: &[u8; 64] = &hex!(
 /// |     32         | 32  | 32  |     48     |   48  |
 /// with z and y being padded 32 byte big endian values
 pub fn run(input: &[u8], gas: &mut GasTracker) -> PrecompileResult {
-    gas.spend(GAS_COST)?;
+    run_with_gas_cost(input, GAS_COST, gas)
+}
+
+/// Run kzg point evaluation precompile charging `gas_cost`. See [`run`].
+pub fn run_with_gas_cost(input: &[u8], gas_cost: u64, gas: &mut GasTracker) -> PrecompileResult {
+    gas.spend(gas_cost)?;
 
     // Verify input length.
     if input.len() != 192 {
@@ -402,5 +407,31 @@ mod tests {
             }
             _ => Vec::new(),
         }
+    }
+
+    #[test]
+    fn run_with_gas_cost_spends_gas_cost() {
+        let commitment = hex!(
+            "8f59a8d2a1a625a17f3fea0fe5eb8c896db3764f3185481bc22f91b4aaffcca25f26936857bc3a7c2539ea8ec3a952b7"
+        );
+        let z = hex!("73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000000");
+        let y = hex!("1522a4a7f34e1ea350ae07c29c96c7e79655aa926122e95fe69fcbd932ca49e9");
+        let proof = hex!(
+            "a62ad71d14c5719385c0686f1871430475bf3a00f0aa3f7b8dd99a9abc2160744faf0070725e00b60ad9a026a15b1a8c"
+        );
+        let input = [&kzg_to_versioned_hash(&commitment)[..], &z, &y, &commitment, &proof].concat();
+        let spent = |gas_limit, evaluate: &dyn Fn(&mut GasTracker) -> PrecompileResult| {
+            let mut gas = GasTracker::new(gas_limit);
+            evaluate(&mut gas)
+                .map(|output| (gas.spent(), output.bytes().to_vec()))
+                .map_err(|err| err.as_halt().cloned())
+        };
+        let ethereum = |gas: &mut GasTracker| run(&input, gas);
+        let custom = |gas: &mut GasTracker| run_with_gas_cost(&input, 130_000, gas);
+
+        assert_eq!(spent(50_000, &ethereum), Ok((50_000, RETURN_VALUE.to_vec())));
+        assert_eq!(spent(49_999, &ethereum), Err(Some(PrecompileHalt::OutOfGas)));
+        assert_eq!(spent(130_000, &custom), Ok((130_000, RETURN_VALUE.to_vec())));
+        assert_eq!(spent(129_999, &custom), Err(Some(PrecompileHalt::OutOfGas)));
     }
 }
